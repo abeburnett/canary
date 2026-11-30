@@ -18,9 +18,13 @@ LIB="$WORK/payload"
 mkdir -p "$LIB/bin" "$WORK/scripts" "$OUT"
 cp "$ROOT/LICENSE" "$LIB/"
 cp "$ROOT/bin/canary" "$LIB/bin/canary"
+if [ -x "$ROOT/scripts/build-macos-ui.sh" ] && command -v swiftc >/dev/null 2>&1; then
+  "$ROOT/scripts/build-macos-ui.sh" "$LIB/bin/canary-prompt" >/dev/null
+fi
 (cd "$ROOT" && find canary -name '*.py' -not -path '*/__pycache__/*' -print0 | xargs -0 -I{} rsync -R {} "$LIB/")
 chmod 755 "$LIB/bin/canary"
-find "$LIB" -type f ! -path "*/bin/canary" -exec chmod 644 {} +
+[ -f "$LIB/bin/canary-prompt" ] && chmod 755 "$LIB/bin/canary-prompt"
+find "$LIB" -type f ! -path "*/bin/canary" ! -path "*/bin/canary-prompt" -exec chmod 644 {} +
 # macOS keeps com.apple.provenance on these files; the package records it as
 # AppleDouble entries, which Installer restores as attributes, not files.
 xattr -cr "$WORK/payload" 2>/dev/null || true

@@ -7,7 +7,6 @@ the person's dialog labelled as such, and to the agent only as a sanitized
 name or a validated GitHub identifier.
 """
 
-import fcntl
 import hashlib
 import http.client
 import json
@@ -22,14 +21,14 @@ import tarfile
 import tempfile
 import time
 
-from canary import classify, explain, guestlist, scan
+from canary import classify, explain, guestlist, platform_compat, scan, ui
 from canary.hosts import claude as claude_host
 from canary.hosts import codex as codex_host
 
 EXIT_FOR_OUTCOME = {"installed": 0, "declined": 10, "not_installed": 10, "refused": 20}
 HOSTS = {"claude": ("Claude Code", claude_host, (".claude",)),
          "codex": ("Codex", codex_host, (".codex", ".agents"))}
-SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/Canary")
+SUPPORT_DIR = platform_compat.default_support_dir()
 MAX_DOWNLOAD = 50 * 1024 * 1024
 MAX_EXTRACTED = 200 * 1024 * 1024
 MAX_ENTRIES = 5000
@@ -447,13 +446,60 @@ class _Commit:
 
     def __enter__(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | platform_compat.nofollow_flag(), 0o600)
+        platform_compat.lock_file(self.fd)
         return self
 
     def __exit__(self, *exc):
-        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        platform_compat.unlock_file(self.fd)
         os.close(self.fd)
+
+
+TRUSTED_SOURCE_RE = re.compile(rf"^{OWNER}/{REPO}$")
+
+
+def normalize_trusted_source(spec):
+    cleaned = (spec or "").strip().lower()
+    if not TRUSTED_SOURCE_RE.fullmatch(cleaned):
+        raise SourceError("Expected owner/repo (for example: anthropics/skills).")
+    return cleaned
+
+
+def list_trusted_sources(home=None):
+    home = home or os.path.expanduser("~")
+    lock = _read_lock(home)
+    items = lock.get("trusted_sources")
+    return sorted({s.lower() for s in items if isinstance(s, str) and TRUSTED_SOURCE_RE.fullmatch(s)}) if isinstance(items, list) else []
+
+
+def set_trusted_source(spec, *, home=None, remove=False):
+    home = home or os.path.expanduser("~")
+    key = normalize_trusted_source(spec)
+    with _Commit(home):
+        lock = _read_lock(home)
+        current = set(list_trusted_sources(home))
+        if remove:
+            current.discard(key)
+        else:
+            current.add(key)
+        lock["trusted_sources"] = sorted(current)
+        _write_lock(home, lock)
+    return sorted(current)
+
+
+def _is_trusted_auto_approve(lock, owner, repo, verdict, capabilities, replacing):
+    """Auto-approve ONLY when verified GitHub owner/repo is trusted, verdict is
+    LIKELY_SAFE (both static scan & isolated AI passed), zero code/tool
+    capabilities exist, and no existing install is being replaced."""
+    if replacing or not owner or not repo or verdict != "LIKELY_SAFE":
+        return False
+    if any(k in scan.REVIEW_CAPABILITIES for k in capabilities):
+        return False
+    sources = lock.get("trusted_sources")
+    if not isinstance(sources, list):
+        return False
+    target = f"{owner}/{repo}".lower()
+    return any(isinstance(s, str) and s.lower() == target for s in sources)
 
 
 # ---- the person's approval -------------------------------------------------
@@ -570,9 +616,24 @@ end run"""
 
 
 def macos_dialog(summary):
-    """True to install, False when the person cancels, None when no dialog
-    could be shown or nobody answered."""
-    return ask(dialog_text(summary), summary["verdict"], confirm=summary.get("confirm"))
+    """Show the native approval UI for the current OS (SwiftUI sheet on macOS,
+    zenity/tty on Linux, WinForms on Windows, AppleScript fallback on macOS).
+    When a test patches `add.ask`, delegate directly to `ask` without launching
+    an external UI helper."""
+    if ask is not _REAL_ASK:
+        return ask(dialog_text(summary), summary["verdict"], confirm=summary.get("confirm"))
+    payload = ui.build_ui_payload(summary, PLAIN, HOSTS)
+    approved, trust_checked = ui.prompt_decision(
+        payload,
+        ask,
+        dialog_text(summary),
+        summary["verdict"],
+        confirm=summary.get("confirm"),
+        session=summary.get("_session"),
+    )
+    if approved is True and trust_checked:
+        summary["_trust_source_checked"] = True
+    return approved
 
 
 def ask(text, verdict, yes=None, confirm=None):
@@ -601,6 +662,9 @@ def ask(text, verdict, yes=None, confirm=None):
     if button.strip() != yes:
         return None
     return bool(typed.strip()) and typed.strip().casefold() == confirm.strip().casefold()
+
+
+_REAL_ASK = ask
 
 
 # ---- the flow ------------------------------------------------------------
@@ -647,6 +711,7 @@ def add(source, *, home=None, support_dir=None, approve=None, fetch=None,
     (canary/replace.py). Raises SourceError (exit 2) or LockError (exit 3)."""
     home = home or os.path.expanduser("~")
     support_dir = support_dir or SUPPORT_DIR
+    interactive_ui = approve is None and ask is _REAL_ASK
     approve = approve or macos_dialog
     fetch = fetch or github_fetch
     kind, *rest = parse_source(source)
@@ -655,122 +720,166 @@ def add(source, *, home=None, support_dir=None, approve=None, fetch=None,
         raise SourceError("Neither Claude Code nor Codex is set up for this user.")
     lock = _read_lock(home)
 
+    source_display = f"github.com/{rest[0]}/{rest[1]}" if kind == "github" else os.path.basename(rest[0])
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
     quarantine = os.path.join(support_dir, "quarantine", run_id)
     os.makedirs(quarantine, mode=0o700)
     work = None
     try:
-        work = tempfile.mkdtemp(prefix="canary-add-")
-        try:
-            snapshot, name, owner, repo, ref, commit, path = _unpack(
-                kind, rest, fetch, work, quarantine)
-        except (OSError, ValueError, UnicodeError, tarfile.TarError):
-            # Error text from the file system can quote package file names.
-            raise SourceError("The package could not be unpacked safely.") from None
-        snapshot_digest = tree_digest(snapshot)
-        result = classify.check(snapshot, backend=backend, model=model, timeout_s=timeout_s,
-                                log_dir=os.path.join(support_dir, "logs"))
-        verdict, reasons = result["verdict"], result["reasons"]
-        out = {"schema": "canary.add/1", "outcome": None, "verdict": verdict, "name": name,
-               "source": {"owner": owner, "repo": repo, "commit": commit},
-               "installed": [], "reasons": list(reasons),
-               "headline": result["headline"], "next_steps": result["next_steps"],
-               "recommendation": result["recommendation"], "risks": result["risks"]}
-        destinations = [os.path.join(HOSTS[h][1].install_root(home), name) for h in hosts]
-        places = places_of(destinations)
-        replacing = None
-        if replace:
-            from canary import replace as replacing
-            reason, plan = replacing.plan(lock, name, destinations, guestlist.user_roots(home),
-                                          home, support_dir)
-        else:
-            reason = conflict_reason(lock, [name], places, destinations, home)
-        if reason:
-            out["outcome"] = "not_installed"
-            out["reasons"].append(reason)
-            _record(guestlist.record_decision, home, name, verdict, "not_installed",
-                    support=support_dir)
-            return out
-        unwritable = [os.path.dirname(d) for d in destinations
-                      if os.path.isdir(os.path.dirname(d))
-                      and not os.access(os.path.dirname(d), os.W_OK)]
-        if unwritable:
-            # Ask nobody to approve an install that cannot happen.
-            out["outcome"] = "not_installed"
-            out["reasons"].append(f"SkillCanary cannot write to {unwritable[0]}. If this Mac "
-                                  "was set to Lockdown by an earlier SkillCanary, run canary "
-                                  "setup --level guard to return the folder to you.")
-            _record(guestlist.record_decision, home, name, verdict, "not_installed",
-                    support=support_dir)
-            return out
+        with ui.ProgressSession(source_display, enabled=interactive_ui, timeout_s=DIALOG_SECONDS) as session:
+            work = tempfile.mkdtemp(prefix="canary-add-")
+            try:
+                snapshot, name, owner, repo, ref, commit, path = _unpack(
+                    kind, rest, fetch, work, quarantine)
+            except (OSError, ValueError, UnicodeError, tarfile.TarError):
+                # Error text from the file system can quote package file names.
+                raise SourceError("The package could not be unpacked safely.") from None
+            commit_note = f"Pinned commit {commit[:7]}" if commit else f"Snapshotted {name}"
+            session.update("fetch", "done", commit_note)
+            session.update("scan", "active", "Checking raw UTF-8, invisible chars, HTML comments & rules…")
+            if session.cancelled_early():
+                out = {"schema": "canary.add/1", "outcome": "declined", "verdict": "NEEDS_REVIEW",
+                       "name": name, "source": {"owner": owner, "repo": repo, "commit": commit},
+                       "installed": [], "reasons": ["The person declined the install."],
+                       "headline": "", "next_steps": [], "recommendation": None, "risks": []}
+                return out
 
-        summary = {"verdict": verdict, "reasons": reasons, "name": name, "owner": owner,
-                   "capabilities": sorted({c["kind"] for c in result["scan"]["capabilities"]}),
-                   "repo": repo, "commit": commit, "hosts": hosts, "_snapshot": snapshot,
+            snapshot_digest = tree_digest(snapshot)
+            clf_summaries = []
+
+            def _on_stage(stage, data):
+                if stage == "scan_done" and isinstance(data, dict):
+                    cov = data.get("coverage") or {}
+                    n_files = cov.get("files_scanned", 0)
+                    b_size = ui._human_size(cov.get("bytes_scanned", 0))
+                    session.update("scan", "done", f"{n_files} file(s) ({b_size}) scanned")
+                elif stage == "ai_start":
+                    session.update("ai", "active", "Zero-tool sandbox — your coding agent cannot see this skill")
+                elif stage == "ai_done":
+                    session.update("ai", "done", "Complete")
+
+            result, confident = classify._check(
+                snapshot, backend=backend, model=model, timeout_s=timeout_s,
+                log_dir=os.path.join(support_dir, "logs"),
+                _summary_out=clf_summaries, on_stage=_on_stage,
+            )
+            verdict, reasons = result["verdict"], result["reasons"]
+            out = {"schema": "canary.add/1", "outcome": None, "verdict": verdict, "name": name,
+                   "source": {"owner": owner, "repo": repo, "commit": commit},
+                   "installed": [], "reasons": list(reasons),
                    "headline": result["headline"], "next_steps": result["next_steps"],
                    "recommendation": result["recommendation"], "risks": result["risks"]}
-        if replacing and plan["existing"]:
-            summary["replacing"] = replacing.summary(plan, home)
-        unsafe = verdict == "UNSAFE"
-        if unsafe:
-            summary["confirm"] = name
-        answer = approve(summary)
-        if unsafe and answer is not True:
-            # Only the person's answer to the confirm dialog refuses an unsafe skill.
-            out["outcome"] = "refused"
-            out["reasons"].append("Not installed: SkillCanary judged it unsafe.")
-            out["reasons"].append("You chose not to install it anyway." if answer is False else
-                                  "Nobody answered the SkillCanary dialog.")
-            _record(guestlist.record_decision, home, name, verdict, "refused", support=support_dir)
-            return out
-        if answer is not True:
-            out["outcome"] = "declined" if answer is False else "not_installed"
-            _record(guestlist.record_decision, home, name, verdict, out["outcome"],
-                    support=support_dir)
-            out["reasons"].append("The person declined the install." if answer is False else
-                                  "Nobody approved it on the Mac's screen; ask the person to "
-                                  "run canary add again and answer the SkillCanary dialog.")
-            return out
-
-        fields = {"source": source if kind == "github" else "local", "owner": owner,
-                  "repo": repo, "ref": ref, "commit": commit, "path": path}
-        origin = ({"kind": "github", "owner": owner, "repo": repo, "commit": commit}
-                  if kind == "github" else {"kind": "local"})
-        with _Commit(home):
-            lock = _read_lock(home)
-            if replacing:
-                return _replace_committed(
-                    replacing, out, lock, plan, home, support_dir, snapshot, snapshot_digest,
-                    run_id, name, verdict, result, fields, places, destinations, unsafe, origin)
-            reason = conflict_reason(lock, [name], places, destinations, home)
+            destinations = [os.path.join(HOSTS[h][1].install_root(home), name) for h in hosts]
+            places = places_of(destinations)
+            replacing = None
+            if replace:
+                from canary import replace as replacing
+                reason, plan = replacing.plan(lock, name, destinations, guestlist.user_roots(home),
+                                              home, support_dir)
+            else:
+                reason = conflict_reason(lock, [name], places, destinations, home)
             if reason:
                 out["outcome"] = "not_installed"
                 out["reasons"].append(reason)
+                _record(guestlist.record_decision, home, name, verdict, "not_installed",
+                        support=support_dir)
                 return out
-            # Chosen now: once the files exist, a dead record of the same
-            # name would look live.
-            key = choose_key(lock, name, places)
-            if key is None:
+            unwritable = [os.path.dirname(d) for d in destinations
+                          if os.path.isdir(os.path.dirname(d))
+                          and not os.access(os.path.dirname(d), os.W_OK)]
+            if unwritable:
+                # Ask nobody to approve an install that cannot happen.
                 out["outcome"] = "not_installed"
-                out["reasons"].append("Another install got there first; nothing was installed.")
+                out["reasons"].append(f"SkillCanary cannot write to {unwritable[0]}. If this Mac "
+                                      "was set to Lockdown by an earlier SkillCanary, run canary "
+                                      "setup --level guard to return the folder to you.")
+                _record(guestlist.record_decision, home, name, verdict, "not_installed",
+                        support=support_dir)
                 return out
-            # Recorded before the files appear, so the watcher leaves them alone.
-            _record(guestlist.record_install, home, destinations, name, verdict,
-                    support=support_dir, source=snapshot, override=unsafe, origin=origin)
-            done = _install(snapshot, destinations, snapshot_digest, run_id, name, out)
-            if done is None:
+
+            caps_list = sorted({c["kind"] for c in result["scan"]["capabilities"]})
+            clf_info = dict(result["classifier"], confident=confident)
+            summary = {"verdict": verdict, "reasons": reasons, "name": name, "owner": owner,
+                       "capabilities": caps_list,
+                       "repo": repo, "commit": commit, "hosts": hosts, "_snapshot": snapshot,
+                       "_coverage": result["scan"]["coverage"],
+                       "_classifier": clf_info,
+                       "_classifier_summary": clf_summaries[0] if clf_summaries else None,
+                       "_session": session if interactive_ui else None,
+                       "headline": result["headline"], "next_steps": result["next_steps"],
+                       "recommendation": result["recommendation"], "risks": result["risks"]}
+            if replacing and plan["existing"]:
+                summary["replacing"] = replacing.summary(plan, home)
+            unsafe = verdict == "UNSAFE"
+            if unsafe:
+                summary["confirm"] = name
+
+            auto_trusted = _is_trusted_auto_approve(lock, owner, repo, verdict, caps_list, replacing)
+            if auto_trusted:
+                answer = True
+                out["reasons"].append(f"Auto-approved: github.com/{owner}/{repo} is a trusted source (verified clean, instructions only).")
+            else:
+                answer = approve(summary)
+            if unsafe and answer is not True:
+                # Only the person's answer to the confirm dialog refuses an unsafe skill.
+                out["outcome"] = "refused"
+                out["reasons"].append("Not installed: SkillCanary judged it unsafe.")
+                out["reasons"].append("You chose not to install it anyway." if answer is False else
+                                      "Nobody answered the SkillCanary dialog.")
+                _record(guestlist.record_decision, home, name, verdict, "refused", support=support_dir)
                 return out
-            try:
-                return _finish(out, lock, home, key, name, verdict, result, done, fields,
-                               overridden=unsafe)
-            except OSError:
-                for dest in done:
-                    _remove(dest)
-                out["outcome"] = "not_installed"
-                out["installed"] = []
-                out["reasons"].append("SkillCanary could not record the install, so it "
-                                      "removed it again.")
+            if answer is not True:
+                out["outcome"] = "declined" if answer is False else "not_installed"
+                _record(guestlist.record_decision, home, name, verdict, out["outcome"],
+                        support=support_dir)
+                out["reasons"].append("The person declined the install." if answer is False else
+                                      "Nobody approved it on the Mac's screen; ask the person to "
+                                      "run canary add again and answer the SkillCanary dialog.")
                 return out
+
+            fields = {"source": source if kind == "github" else "local", "owner": owner,
+                      "repo": repo, "ref": ref, "commit": commit, "path": path}
+            origin = ({"kind": "github", "owner": owner, "repo": repo, "commit": commit}
+                      if kind == "github" else {"kind": "local"})
+            with _Commit(home):
+                lock = _read_lock(home)
+                if summary.get("_trust_source_checked") and owner and repo and verdict == "LIKELY_SAFE":
+                    ts = set(lock.get("trusted_sources") or [])
+                    ts.add(f"{owner}/{repo}".lower())
+                    lock["trusted_sources"] = sorted(ts)
+                if replacing:
+                    return _replace_committed(
+                        replacing, out, lock, plan, home, support_dir, snapshot, snapshot_digest,
+                        run_id, name, verdict, result, fields, places, destinations, unsafe, origin)
+                reason = conflict_reason(lock, [name], places, destinations, home)
+                if reason:
+                    out["outcome"] = "not_installed"
+                    out["reasons"].append(reason)
+                    return out
+                # Chosen now: once the files exist, a dead record of the same
+                # name would look live.
+                key = choose_key(lock, name, places)
+                if key is None:
+                    out["outcome"] = "not_installed"
+                    out["reasons"].append("Another install got there first; nothing was installed.")
+                    return out
+                # Recorded before the files appear, so the watcher leaves them alone.
+                _record(guestlist.record_install, home, destinations, name, verdict,
+                        support=support_dir, source=snapshot, override=unsafe, origin=origin)
+                done = _install(snapshot, destinations, snapshot_digest, run_id, name, out)
+                if done is None:
+                    return out
+                try:
+                    return _finish(out, lock, home, key, name, verdict, result, done, fields,
+                                   overridden=unsafe)
+                except OSError:
+                    for dest in done:
+                        _remove(dest)
+                    out["outcome"] = "not_installed"
+                    out["installed"] = []
+                    out["reasons"].append("SkillCanary could not record the install, so it "
+                                          "removed it again.")
+                    return out
     finally:
         if work:
             _remove(work)

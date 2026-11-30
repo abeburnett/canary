@@ -29,6 +29,7 @@ USAGE = ("usage: canary scan <skill-file-or-directory> [--json | --text] [--exce
          "       canary restore <held-id-or-replaced-id>\n"
          "       canary drop <held-id>\n"
          "       canary trust <skill-folder-or-skills-folder>\n"
+         "       canary trust-source [<owner/repo> | --remove <owner/repo> | --list]\n"
          "       canary setup [--level scan|guard]\n"
          "       canary doctor [--json | --prune]\n"
          "       canary digest <folder>")
@@ -490,6 +491,35 @@ def _session_start(args):
     return 0
 
 
+def _trust_source(args):
+    """Manage GitHub owner/repo trusted sources (auto-approves verified clean
+    instructions-only skills only; scripts, hooks, MCP, or findings still prompt)."""
+    if not args or args == ["--list"]:
+        sources = add.list_trusted_sources()
+        if not sources:
+            print("No trusted sources configured.")
+        else:
+            for s in sources:
+                print(f"github.com/{s}")
+        return 0
+    remove = False
+    if args[0] == "--remove" and len(args) == 2:
+        remove, spec = True, args[1]
+    elif len(args) == 1 and not args[0].startswith("-"):
+        spec = args[0]
+    else:
+        print(USAGE, file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        updated = add.set_trusted_source(spec, remove=remove)
+    except (add.SourceError, add.LockError) as exc:
+        print(f"canary: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    verb = "Removed" if remove else "Trusted"
+    print(f"{verb} github.com/{spec.lower()} ({len(updated)} trusted source(s) total).")
+    return 0
+
+
 def _digest(args):
     if len(args) != 1 or not os.path.isdir(args[0]):
         print(USAGE, file=sys.stderr)
@@ -534,6 +564,8 @@ def main(argv):
             return _list(rest)
         if command == "trust":
             return _trust(rest)
+        if command == "trust-source":
+            return _trust_source(rest)
         if command == "restore":
             return _restore(rest)
         if command == "drop":

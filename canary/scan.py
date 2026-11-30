@@ -22,7 +22,7 @@ import stat
 import unicodedata
 import zlib
 
-from canary import catalog
+from canary import catalog, platform_compat
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_ENTRIES = 5000
@@ -172,12 +172,51 @@ def normalize(text):
 def _inventory(root, exclude=frozenset()):
     """Yield (rel, kind, payload) for every entry under root.
 
-    Walks with directory handles, so paths longer than the OS limit are still
-    read, and never follows links. For kind 'file' the payload is what
-    _read_at returned; any other kind is a skip reason with payload None.
+    Walks with directory handles on POSIX (so paths longer than the OS limit are
+    still read) and falls back cleanly to os.walk on Windows; never follows links.
     """
     errors = []
     count = 0
+    if not hasattr(os, "fwalk"):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=errors.append):
+            rel_dir = os.path.relpath(dirpath, root)
+            depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+            keep = []
+            for d in dirnames:
+                rel = os.path.normpath(os.path.join(rel_dir, d))
+                if rel in exclude:
+                    continue
+                count += 1
+                if count > MAX_ENTRIES:
+                    yield rel, "too_many_entries", None
+                    return
+                full = os.path.join(dirpath, d)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    yield rel, "unreadable", None
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    yield rel, "symlink", None
+                elif depth + 1 > MAX_DEPTH:
+                    yield rel, "too_deep", None
+                else:
+                    keep.append(d)
+            dirnames[:] = keep
+            for name in filenames:
+                rel = os.path.normpath(os.path.join(rel_dir, name))
+                if rel in exclude:
+                    continue
+                count += 1
+                if count > MAX_ENTRIES:
+                    yield rel, "too_many_entries", None
+                    return
+                yield rel, "file", _read_path(os.path.join(dirpath, name))
+        for exc in errors:
+            name = getattr(exc, "filename", None)
+            yield (os.path.relpath(name, root) if name else "?"), "unreadable", None
+        return
+
     for dirpath, dirnames, filenames, dirfd in os.fwalk(
             root, follow_symlinks=False, onerror=errors.append):
         rel_dir = os.path.relpath(dirpath, root)
@@ -215,6 +254,25 @@ def _inventory(root, exclude=frozenset()):
     for exc in errors:
         name = getattr(exc, "filename", None)
         yield (os.path.relpath(name, root) if name else "?"), "unreadable", None
+
+
+def _read_path(path):
+    """Windows/non-dirfd fallback for _read_at."""
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return "symlink"
+        if not stat.S_ISREG(st.st_mode):
+            return "special_file"
+        if st.st_size > MAX_FILE_BYTES:
+            return "too_large"
+        with open(path, "rb") as fh:
+            data = fh.read(MAX_FILE_BYTES + 1)
+        if len(data) > MAX_FILE_BYTES:
+            return "too_large"
+        return data, bool(st.st_mode & 0o111)
+    except OSError:
+        return "unreadable"
 
 
 def _read_at(dirfd, name):
@@ -489,6 +547,10 @@ def _declarative_manifest(text):
 
 # ------------------------------------------------------------------ threats
 
+HTML_COMMENT = re.compile(r"<!--(.*?)-->", re.S)
+LONG_HTML_COMMENT_CHARS = 180
+
+
 def _obfuscation(rel, text):
     findings = []
     for n, line in enumerate(text.splitlines(), start=1):
@@ -497,6 +559,15 @@ def _obfuscation(rel, text):
             findings.append(catalog.finding("invisible-character", rel, n, body))
         elif any(_mixed_script(w) for w in WORD.findall(INVISIBLE.sub("", body))):
             findings.append(catalog.finding("mixed-script-word", rel, n, body))
+    ext = os.path.splitext(rel)[1].lower()
+    if ext in (".md", ".markdown"):
+        for m in HTML_COMMENT.finditer(text):
+            inner = m.group(1).strip()
+            if not inner:
+                continue
+            line_no = text.count("\n", 0, m.start()) + 1
+            sev = "medium" if len(inner) > LONG_HTML_COMMENT_CHARS else "info"
+            findings.append(catalog.finding("hidden-html-comment", rel, line_no, m.group(0), severity=sev))
     return findings
 
 
@@ -647,6 +718,7 @@ def scan_package(target, excerpts=False, exclude=(), texts=None):
 
     findings, capabilities, skipped, manifest = [], [], [], []
     scanned = 0
+    bytes_scanned = 0
     for rel, kind, payload in entries:
         if kind == "file" and isinstance(payload, str):
             kind, payload = payload, None
@@ -676,6 +748,7 @@ def scan_package(target, excerpts=False, exclude=(), texts=None):
             manifest.append(f"{rel}\0unreadable")
             continue
         scanned += 1
+        bytes_scanned += len(data)
         if texts is not None:
             texts.append((rel, text))
         manifest.append(f"{rel}\0file\0{'x' if executable else '-'}\0{_sha(data)}")
@@ -716,6 +789,8 @@ def scan_package(target, excerpts=False, exclude=(), texts=None):
         item["path_id"] = _path_id(item["path"])
         if not excerpts:
             del item["path"]
+    invisible_count = sum(1 for f in findings if f["check_id"] == "invisible-character")
+    html_comment_count = sum(1 for f in findings if f["check_id"] == "hidden-html-comment")
     result = {
         "schema": "canary.scan/1",
         "target_id": _path_id(os.path.abspath(target)),
@@ -724,7 +799,10 @@ def scan_package(target, excerpts=False, exclude=(), texts=None):
         "threat_verdict": threat,
         "score": score,
         "coverage": {"complete": complete, "files_total": len(entries),
-                     "files_scanned": scanned, "skipped": skipped},
+                     "files_scanned": scanned, "bytes_scanned": bytes_scanned,
+                     "invisible_chars_found": invisible_count,
+                     "html_comments_found": html_comment_count,
+                     "skipped": skipped},
         "capabilities": capabilities,
         "findings": findings,
         "reasons": reasons,

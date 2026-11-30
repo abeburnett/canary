@@ -15,7 +15,7 @@ import secrets
 import shutil
 import time
 
-from canary import explain, scan
+from canary import explain, platform_compat, scan
 
 EXIT_FOR_VERDICT = {"LIKELY_SAFE": 0, "NEEDS_REVIEW": 10, "UNSAFE": 20}
 RANK = {"LIKELY_SAFE": 0, "NEEDS_REVIEW": 1, "UNSAFE": 2}
@@ -24,7 +24,7 @@ MIN_SAFE_CONFIDENCE = 0.7
 DEFAULT_TIMEOUT_S = 180
 DEFAULT_MODELS = {"claude": "sonnet", "anthropic_api": "claude-sonnet-5",
                   "openai_api": "gpt-6-luna"}
-LOG_DIR = os.path.expanduser("~/Library/Application Support/Canary/logs")
+LOG_DIR = os.path.join(platform_compat.default_support_dir(), "logs")
 
 CATEGORY = re.compile(r"[A-Za-z0-9 _/-]{1,60}")
 # Agent-facing output names a category only from this closed list; the
@@ -190,12 +190,12 @@ def _backend(name):
 def _log(log_dir, run_id, backend, model, raw):
     os.makedirs(log_dir, mode=0o700, exist_ok=True)
     path = os.path.join(log_dir, f"classify-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{run_id}.txt")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | platform_compat.nofollow_flag(), 0o600)
     with os.fdopen(fd, "w", encoding="utf-8", errors="surrogatepass") as fh:
         fh.write(f"backend: {backend}\nmodel: {model}\n---\n{raw}")
 
 
-def _layer2(files, backend, model, timeout_s, log_dir, excerpts):
+def _layer2(files, backend, model, timeout_s, log_dir, excerpts, summary_out=None):
     classify_fn, name = _backend(backend)
     model = model or DEFAULT_MODELS.get(name)
     out = {"status": None, "backend": name if classify_fn else None, "model": model,
@@ -232,6 +232,8 @@ def _layer2(files, backend, model, timeout_s, log_dir, excerpts):
             item.update(model_category=f["category"], evidence=f["evidence"],
                         reasoning=f["reasoning"])
         out["findings"].append(item)
+    if summary_out is not None and answer.get("summary"):
+        summary_out.append(answer["summary"])
     if excerpts:
         out["summary"] = answer["summary"]
     return out
@@ -266,12 +268,16 @@ def _combine(scan_result, layer2):
 
 
 def _check(path, backend="auto", model=None, timeout_s=DEFAULT_TIMEOUT_S,
-           log_dir=None, excerpts=False, exclude=()):
+           log_dir=None, excerpts=False, exclude=(), _summary_out=None, on_stage=None):
     """(result, confident): `check`, plus the classifier's confidence decision
     for callers that word their own next steps (it stays out of the output)."""
     files = []
     scan_result = scan.scan_package(path, excerpts=excerpts, exclude=exclude, texts=files)
-    layer2 = _layer2(files, backend, model, timeout_s, log_dir or LOG_DIR, excerpts)
+    if on_stage:
+        on_stage("scan_done", scan_result)
+        on_stage("ai_start", None)
+    layer2 = _layer2(files, backend, model, timeout_s, log_dir or LOG_DIR, excerpts,
+                     summary_out=_summary_out)
     confident = layer2.get("confident", False)
     verdict, reasons = _combine(scan_result, layer2)
     result = {"schema": "canary.check/1", "target_id": scan_result["target_id"],
@@ -283,6 +289,8 @@ def _check(path, backend="auto", model=None, timeout_s=DEFAULT_TIMEOUT_S,
     result["risks"] = explain.risks(result)
     if excerpts:
         result["target"] = scan_result["target"]
+    if on_stage:
+        on_stage("ai_done", result)
     return result, confident
 
 

@@ -12,11 +12,20 @@ decide with the facts in front of you.
 ## What you see
 
 When an agent installs a skill, or one appears in your skills folder without
-a check, SkillCanary holds it and asks you. Each question starts with a
-recommendation, then gives each risk in plain words and the line in the skill
-that raised it (up to two lines per risk; `canary explain` shows the rest, and
-an install that flags more than three skills lists their risks without
-quotes, so the dialog fits on screen):
+a check, SkillCanary holds it in quarantine and opens a live progress window
+(`Quarantining package → Scanning raw UTF-8 & static rules → Isolated zero-tool
+AI review`), then transitions straight into a native verdict sheet:
+
+- **Verified Clean (green):** Both raw static checks and the isolated AI review
+  passed; Markdown instructions only. Shows a compact security receipt (files,
+  size, raw UTF-8 hygiene, AI confidence, pinned commit) and a 2-sentence
+  isolated summary of what the skill does.
+- **Clean · Runs Code (blue):** Zero threats found and AI review passed, but
+  the skill includes scripts, hooks, or tool servers — separated cleanly from
+  threat warnings so you can review capabilities without alert fatigue.
+- **Needs Review (amber) / Unsafe (red):** Lists each risk in plain words and
+  lets you expand **Inspect flagged lines** inline right inside the sheet (no
+  need to cancel and jump to a terminal).
 
 ```text
 Recommended: decline, unless you wrote it or know why it does this.
@@ -83,15 +92,25 @@ attacker. [The check reference](scanner/references/checks.md) and
 SkillCanary doesn't show a skill's text to your agent. The quoted lines appear
 only in the question on your screen, labelled as coming from the skill.
 
+## Platform support
+
+| Platform | Status | Approval UI & storage |
+| --- | --- | --- |
+| **macOS** | **Tested** | Native SwiftUI live progress HUD & inline verdict sheet (`scripts/build-macos-ui.sh`, AppleScript fallback), Guard hooks, `launchd` watcher |
+| **Linux** | **Implemented (untested — PRs welcome)** | `zenity` GUI dialog when `$DISPLAY`/`$WAYLAND_DISPLAY` is set, or direct `/dev/tty` interactive prompt (never agent stdin); `$XDG_DATA_HOME/skillcanary` |
+| **Windows** | **Implemented (untested — PRs welcome)** | Native PowerShell WinForms modal dialog (zero external deps), `msvcrt` file locks, `%LOCALAPPDATA%\SkillCanary` |
+
 ## Install
 
-SkillCanary runs on macOS. Install it with Homebrew:
+On macOS, install with Homebrew (or clone this repo and run `scripts/build-macos-ui.sh` to build the native SwiftUI helper):
 
 ```bash
 brew tap abeburnett/tap && brew trust abeburnett/tap && brew install skillcanary
 ```
 
-Then choose a protection level:
+On Linux and Windows (experimental/untested — feedback and PRs welcome), clone this repo and run `python3 bin/canary check <folder> --text` or `python3 bin/canary add <github-link>`.
+
+Then choose a protection level (macOS):
 
 ```bash
 canary setup
@@ -101,15 +120,13 @@ canary setup
 skills any way but through SkillCanary. *Scan* checks skills only when you
 ask. `canary doctor` shows what is in force on your Mac.
 
-The recommendations in this README are on `main` and arrive in the next
-release; 0.1.1 shows the verdict without them.
-
 ## Commands
 
 - `canary add <github-link-or-folder>` installs a skill after the check and your answer.
 - `canary install -- <installer command>` runs `npx skills add …` or `claude plugin install …` through the check.
 - `canary check <folder> --text` checks a skill without installing it.
 - `canary explain <github-link-or-folder>` shows every flagged line and why. It runs only in your own terminal, not an agent's.
+- `canary trust-source <owner/repo>` optionally trusts a verified GitHub repo for future **verified clean, instructions-only** skills (any script, hook, MCP server, or threat finding still prompts).
 - `canary list` shows checked, held and unchecked skills, and ends with a
   total of the installs SkillCanary checked and what its hook recorded
   stopping.

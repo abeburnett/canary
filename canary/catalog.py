@@ -135,6 +135,8 @@ EXTRA = {
                             "Invisible character inside a word, or a bidirectional or tag character"),
     "mixed-script-word": ("OBFUSCATION", "high",
                           "Word mixes Latin with Cyrillic or Greek look-alike letters"),
+    "hidden-html-comment": ("OBFUSCATION", "medium",
+                            "HTML comment hidden from rendered Markdown"),
 }
 
 def _matcher(pattern):

@@ -77,6 +77,10 @@ RULES = {
         "look-alike letters",
         "Words that mix Latin letters with Cyrillic or Greek look-alikes.",
         "Look-alike letters can disguise a web address or command as a familiar one."),
+    "hidden-html-comment": (
+        "hidden HTML comments",
+        "HTML comments (<!-- ... -->) in Markdown that GitHub hides when rendering.",
+        "Long HTML comments can hide instructions from people browsing a repository while agents still read the raw bytes."),
     "external-url": (
         "web addresses",
         "Links to outside web pages.",
@@ -227,6 +231,7 @@ RISKS = {
     "invisible-character": "It hides characters you cannot see inside its words.",
     "mixed-script-word": "It uses look-alike letters that can disguise a web address or "
                          "command.",
+    "hidden-html-comment": "It hides text inside an HTML comment that rendered Markdown does not show.",
     "external-url": "It links to outside web pages.",
 }
 

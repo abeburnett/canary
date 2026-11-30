@@ -18,13 +18,13 @@ This is a report, not proof: the ledger lives in the person's account, and
 software running as them can change it.
 """
 
-import fcntl
 import hashlib
 import json
 import os
 import stat
 import time
 
+from canary import platform_compat
 from canary.hosts import claude as claude_host
 from canary.hosts import codex as codex_host
 
@@ -174,12 +174,12 @@ class _Lock:
 
     def __enter__(self):
         os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
-        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | platform_compat.nofollow_flag(), 0o600)
+        platform_compat.lock_file(self.fd)
         return self
 
     def __exit__(self, *exc):
-        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        platform_compat.unlock_file(self.fd)
         os.close(self.fd)
 
 
@@ -236,16 +236,16 @@ def note_hook(home, host, kind):
     line = json.dumps({"at": _now(), "event": "hook", "host": host, "kind": kind},
                       sort_keys=True) + "\n"
     try:
-        lock = os.open(os.path.join(support, "ledger.lock"), os.O_RDWR | os.O_NOFOLLOW)
+        lock = os.open(os.path.join(support, "ledger.lock"), os.O_RDWR | platform_compat.nofollow_flag())
     except OSError:
         return False
     try:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            platform_compat.lock_file(lock, nonblocking=True)
         except OSError:          # held by a scan or another record: drop it
             return False
         try:
-            fd = os.open(os.path.join(support, LEDGER), os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+            fd = os.open(os.path.join(support, LEDGER), os.O_WRONLY | os.O_APPEND | platform_compat.nofollow_flag())
         except OSError:
             return False
         try:
