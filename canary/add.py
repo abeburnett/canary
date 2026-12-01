@@ -472,9 +472,38 @@ def list_trusted_sources(home=None):
     return sorted({s.lower() for s in items if isinstance(s, str) and TRUSTED_SOURCE_RE.fullmatch(s)}) if isinstance(items, list) else []
 
 
-def set_trusted_source(spec, *, home=None, remove=False):
+def _confirm_trust_source(key):
+    """Require explicit human-only confirmation before enrolling a trusted GitHub source."""
+    text = (
+        f"Trust github.com/{key} for future verified clean instruction-only skills?\n\n"
+        "Future skills from this repository that pass both static checks and the isolated AI review "
+        "with zero findings and zero code/tool capabilities will install without prompting. "
+        "Any script, hook, MCP server, replacement, or finding will still prompt.\n\n"
+        "Agents can request this; only you can approve."
+    )
+    if platform_compat.is_macos():
+        return ask(text, "NEEDS_REVIEW", yes="Trust source") is True
+    if platform_compat.is_linux():
+        payload = {
+            "badge": "Trust Source",
+            "recommendation": text,
+            "yes_label": "Trust source",
+            "tone": "review",
+            "source_label": f"github.com/{key}",
+        }
+        return ui._ask_linux(payload, confirm=None) is True
+    return False
+
+
+def set_trusted_source(spec, *, home=None, remove=False, ask_fn=None):
+    """Add or remove a trusted GitHub owner/repo. Enrolling trust requires human
+    confirmation; removing trust is immediate. Returns updated list, or None if declined."""
     home = home or os.path.expanduser("~")
     key = normalize_trusted_source(spec)
+    if not remove:
+        confirm_cb = ask_fn if ask_fn is not None else _confirm_trust_source
+        if confirm_cb(key) is not True:
+            return None
     with _Commit(home):
         lock = _read_lock(home)
         current = set(list_trusted_sources(home))
@@ -487,11 +516,25 @@ def set_trusted_source(spec, *, home=None, remove=False):
     return sorted(current)
 
 
-def _is_trusted_auto_approve(lock, owner, repo, verdict, capabilities, replacing):
-    """Auto-approve ONLY when verified GitHub owner/repo is trusted, verdict is
-    LIKELY_SAFE (both static scan & isolated AI passed), zero code/tool
-    capabilities exist, and no existing install is being replaced."""
+def _is_trusted_auto_approve(
+    lock, owner, repo, verdict, capabilities, replacing, *,
+    coverage=None, classifier=None, confident=False, scan_findings=(),
+):
+    """Auto-approve ONLY when verified GitHub owner/repo is trusted, coverage is complete,
+    isolated AI review is confident SAFE, verdict is LIKELY_SAFE, ZERO non-info findings
+    exist, ZERO review capabilities exist, and no existing install is being replaced."""
     if replacing or not owner or not repo or verdict != "LIKELY_SAFE":
+        return False
+    if not (isinstance(coverage, dict) and coverage.get("complete") is True):
+        return False
+    if not (
+        isinstance(classifier, dict)
+        and classifier.get("status") == "ok"
+        and classifier.get("verdict") == "SAFE"
+        and confident is True
+    ):
+        return False
+    if any(f.get("severity") != "info" for f in (scan_findings or ())):
         return False
     if any(k in scan.REVIEW_CAPABILITIES for k in capabilities):
         return False
@@ -709,8 +752,13 @@ def add(source, *, home=None, support_dir=None, approve=None, fetch=None,
     """Run the whole add flow and return a canary.add/1 result. With
     `replace`, a copy already at the destinations is set aside first
     (canary/replace.py). Raises SourceError (exit 2) or LockError (exit 3)."""
+    if platform_compat.is_windows():
+        raise SourceError(
+            "canary add requires POSIX symlink-safe file operations (macOS or Linux); "
+            "Windows installation is not yet enabled. Use `canary check` on Windows."
+        )
     home = home or os.path.expanduser("~")
-    support_dir = support_dir or SUPPORT_DIR
+    support_dir = support_dir or platform_compat.default_support_dir(home)
     interactive_ui = approve is None and ask is _REAL_ASK
     approve = approve or macos_dialog
     fetch = fetch or github_fetch
@@ -723,10 +771,16 @@ def add(source, *, home=None, support_dir=None, approve=None, fetch=None,
     source_display = f"github.com/{rest[0]}/{rest[1]}" if kind == "github" else os.path.basename(rest[0])
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
     quarantine = os.path.join(support_dir, "quarantine", run_id)
+    ui_session_parent = os.path.join(support_dir, "quarantine", "ui-sessions")
     os.makedirs(quarantine, mode=0o700)
     work = None
     try:
-        with ui.ProgressSession(source_display, enabled=interactive_ui, timeout_s=DIALOG_SECONDS) as session:
+        with ui.ProgressSession(
+            source_display,
+            enabled=interactive_ui,
+            timeout_s=DIALOG_SECONDS,
+            session_parent=ui_session_parent,
+        ) as session:
             work = tempfile.mkdtemp(prefix="canary-add-")
             try:
                 snapshot, name, owner, repo, ref, commit, path = _unpack(
@@ -798,12 +852,15 @@ def add(source, *, home=None, support_dir=None, approve=None, fetch=None,
                 return out
 
             caps_list = sorted({c["kind"] for c in result["scan"]["capabilities"]})
+            scan_findings = result["scan"]["findings"]
+            has_scored_findings = any(f.get("severity") != "info" for f in scan_findings)
             clf_info = dict(result["classifier"], confident=confident)
             summary = {"verdict": verdict, "reasons": reasons, "name": name, "owner": owner,
                        "capabilities": caps_list,
                        "repo": repo, "commit": commit, "hosts": hosts, "_snapshot": snapshot,
                        "_coverage": result["scan"]["coverage"],
                        "_classifier": clf_info,
+                       "_has_scored_findings": has_scored_findings,
                        "_classifier_summary": clf_summaries[0] if clf_summaries else None,
                        "_session": session if interactive_ui else None,
                        "headline": result["headline"], "next_steps": result["next_steps"],
@@ -814,12 +871,58 @@ def add(source, *, home=None, support_dir=None, approve=None, fetch=None,
             if unsafe:
                 summary["confirm"] = name
 
-            auto_trusted = _is_trusted_auto_approve(lock, owner, repo, verdict, caps_list, replacing)
-            if auto_trusted:
-                answer = True
-                out["reasons"].append(f"Auto-approved: github.com/{owner}/{repo} is a trusted source (verified clean, instructions only).")
-            else:
-                answer = approve(summary)
+            fields = {"source": source if kind == "github" else "local", "owner": owner,
+                      "repo": repo, "ref": ref, "commit": commit, "path": path}
+            origin = ({"kind": "github", "owner": owner, "repo": repo, "commit": commit}
+                      if kind == "github" else {"kind": "local"})
+
+            # Check trusted auto-approval under the commit lock first so mid-scan revocation takes effect.
+            auto_approved_committed = False
+            if _is_trusted_auto_approve(
+                lock, owner, repo, verdict, caps_list, replacing,
+                coverage=result["scan"]["coverage"], classifier=clf_info,
+                confident=confident, scan_findings=scan_findings,
+            ):
+                with _Commit(home):
+                    lock = _read_lock(home)
+                    if _is_trusted_auto_approve(
+                        lock, owner, repo, verdict, caps_list, replacing,
+                        coverage=result["scan"]["coverage"], classifier=clf_info,
+                        confident=confident, scan_findings=scan_findings,
+                    ):
+                        out["reasons"].append(
+                            f"Auto-approved: github.com/{owner}/{repo} is a trusted source "
+                            "(verified clean, instructions only)."
+                        )
+                        reason = conflict_reason(lock, [name], places, destinations, home)
+                        if reason:
+                            out["outcome"] = "not_installed"
+                            out["reasons"].append(reason)
+                            return out
+                        key = choose_key(lock, name, places)
+                        if key is None:
+                            out["outcome"] = "not_installed"
+                            out["reasons"].append("Another install got there first; nothing was installed.")
+                            return out
+                        _record(guestlist.record_install, home, destinations, name, verdict,
+                                support=support_dir, source=snapshot, override=False, origin=origin)
+                        done = _install(snapshot, destinations, snapshot_digest, run_id, name, out)
+                        if done is None:
+                            return out
+                        try:
+                            return _finish(out, lock, home, key, name, verdict, result, done, fields,
+                                           overridden=False)
+                        except OSError:
+                            for dest in done:
+                                _remove(dest)
+                            out["outcome"] = "not_installed"
+                            out["installed"] = []
+                            out["reasons"].append("SkillCanary could not record the install, so it "
+                                                  "removed it again.")
+                            return out
+                # Trust was revoked while scanning; release lock before prompting the person.
+
+            answer = approve(summary)
             if unsafe and answer is not True:
                 # Only the person's answer to the confirm dialog refuses an unsafe skill.
                 out["outcome"] = "refused"
@@ -837,13 +940,18 @@ def add(source, *, home=None, support_dir=None, approve=None, fetch=None,
                                       "run canary add again and answer the SkillCanary dialog.")
                 return out
 
-            fields = {"source": source if kind == "github" else "local", "owner": owner,
-                      "repo": repo, "ref": ref, "commit": commit, "path": path}
-            origin = ({"kind": "github", "owner": owner, "repo": repo, "commit": commit}
-                      if kind == "github" else {"kind": "local"})
             with _Commit(home):
                 lock = _read_lock(home)
-                if summary.get("_trust_source_checked") and owner and repo and verdict == "LIKELY_SAFE":
+                if (
+                    summary.get("_trust_source_checked")
+                    and owner and repo
+                    and not replacing
+                    and not has_scored_findings
+                    and not any(k in scan.REVIEW_CAPABILITIES for k in caps_list)
+                    and verdict == "LIKELY_SAFE"
+                    and confident is True
+                    and result["scan"]["coverage"].get("complete") is True
+                ):
                     ts = set(lock.get("trusted_sources") or [])
                     ts.add(f"{owner}/{repo}".lower())
                     lock["trusted_sources"] = sorted(ts)

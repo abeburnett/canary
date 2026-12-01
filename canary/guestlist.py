@@ -39,7 +39,11 @@ MAX_ENTRIES, MAX_BYTES = 5000, 64 << 20
 
 
 def _support(support):
-    return os.path.expanduser(support or SUPPORT)
+    return os.path.expanduser(support) if support else platform_compat.default_support_dir()
+
+
+def _support_for_home(home, support=None):
+    return _support(support) if support else platform_compat.default_support_dir(home)
 
 
 def user_roots(home):
@@ -202,7 +206,7 @@ def _events(support):
 
 def _append(support, events):
     os.makedirs(support, mode=0o700, exist_ok=True)
-    fd = os.open(os.path.join(support, LEDGER), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+    fd = os.open(os.path.join(support, LEDGER), os.O_WRONLY | os.O_APPEND | os.O_CREAT | platform_compat.nofollow_flag(),
                  0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
         for e in events:
@@ -232,7 +236,7 @@ def note_hook(home, host, kind):
     from canary import gate
     if kind not in gate.HOOK_KINDS:
         return False
-    support = os.path.join(home, SUPPORT[2:])
+    support = _support_for_home(home)
     line = json.dumps({"at": _now(), "event": "hook", "host": host, "kind": kind},
                       sort_keys=True) + "\n"
     try:
@@ -409,7 +413,7 @@ def scan(home=None, support=None, cwd=None, first_look=False):
     the ledger has no first look yet, the skills here now are the person's.
     Any other scan counts a skill it has no record of as unchecked."""
     home = home or os.path.expanduser("~")
-    support = _support(support) if support else os.path.join(home, SUPPORT[2:])
+    support = _support_for_home(home, support)
     present = _skills(user_roots(home) + repo_roots(cwd))
     # Fingerprint before taking the lock, so a large skill never holds up
     # another session's scan.
@@ -478,7 +482,7 @@ def record_install(home, folders, name, verdict, support=None, source=None, how=
     skill came from (kind github, installer, local or watcher) and is stored
     on each approval. `covers="content"` marks an approval from the
     held-skill dialog, which covers every copy with the same content."""
-    support = _support(support) if support else os.path.join(home, SUPPORT[2:])
+    support = _support_for_home(home, support)
     at = _now()
     fixed = digest(source) if source else None
     with _Lock(support):
@@ -503,7 +507,7 @@ def record_decision(home, name, verdict, outcome, support=None, digest=None, id=
     """`canary add` checked a skill that was not installed. The watcher
     passes the content's `digest` and the hold's `id` when the person said
     no, so the no is remembered (program 2026-11-15, 2.3)."""
-    support = _support(support) if support else os.path.join(home, SUPPORT[2:])
+    support = _support_for_home(home, support)
     with _Lock(support):
         _append(support, [{"at": _now(), "event": "checked", "name": name, "verdict": verdict},
                           {"at": _now(), "event": outcome, "name": name,
@@ -517,7 +521,7 @@ def trust(folder, home=None, support=None, ask=None):
     run `canary trust`, but only the person's answer marks anything. Returns
     the names marked, or [] when the person did not agree."""
     home = home or os.path.expanduser("~")
-    support = _support(support) if support else os.path.join(home, SUPPORT[2:])
+    support = _support_for_home(home, support)
     real = os.path.realpath(folder)
     targets = ({real: os.path.basename(real)} if os.path.isfile(os.path.join(real, "SKILL.md"))
                else {p: names[0] for p, names in _skills([real]).items()})

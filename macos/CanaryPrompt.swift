@@ -154,10 +154,16 @@ final class SessionModel: ObservableObject {
         finished = true
         timer?.invalidate()
         let out = sessionDir.appendingPathComponent("result.json")
-        let tmp = sessionDir.appendingPathComponent("result.json.tmp")
+        let tmp = sessionDir.appendingPathComponent("result.json.tmp.\(ProcessInfo.processInfo.processIdentifier)")
         if let data = try? JSONEncoder().encode(res) {
-            try? data.write(to: tmp, options: .atomic)
-            _ = try? FileManager.default.replaceItemAt(out, withItemAt: tmp)
+            do {
+                try data.write(to: tmp, options: .withoutOverwriting)
+                if Darwin.rename(tmp.path, out.path) != 0 {
+                    try? FileManager.default.removeItem(at: tmp)
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: tmp)
+            }
         }
         DispatchQueue.main.async {
             NSApp.terminate(nil)

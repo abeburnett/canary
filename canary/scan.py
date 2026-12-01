@@ -257,20 +257,43 @@ def _inventory(root, exclude=frozenset()):
 
 
 def _read_path(path):
-    """Windows/non-dirfd fallback for _read_at."""
+    """Windows/non-dirfd fallback for _read_at with reparse-point & fstat identity verification."""
     try:
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode):
+            return "symlink"
+        # Windows reparse points (junctions, symlinks, mount points)
+        if getattr(st, "st_file_attributes", 0) & 0x400:
             return "symlink"
         if not stat.S_ISREG(st.st_mode):
             return "special_file"
         if st.st_size > MAX_FILE_BYTES:
             return "too_large"
-        with open(path, "rb") as fh:
-            data = fh.read(MAX_FILE_BYTES + 1)
-        if len(data) > MAX_FILE_BYTES:
-            return "too_large"
-        return data, bool(st.st_mode & 0o111)
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | platform_compat.nofollow_flag()
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        fd = os.open(path, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                return "special_file"
+            # Verify the opened handle still refers to the validated lstat entry (defeats lstat->open swap)
+            if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                return "unreadable"
+            if fst.st_size > MAX_FILE_BYTES:
+                return "too_large"
+            chunks, total = [], 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_FILE_BYTES:
+                    return "too_large"
+                chunks.append(chunk)
+            return b"".join(chunks), bool(fst.st_mode & 0o111)
+        finally:
+            os.close(fd)
     except OSError:
         return "unreadable"
 
@@ -547,8 +570,34 @@ def _declarative_manifest(text):
 
 # ------------------------------------------------------------------ threats
 
-HTML_COMMENT = re.compile(r"<!--(.*?)-->", re.S)
 LONG_HTML_COMMENT_CHARS = 180
+
+
+def _iter_html_comments(text):
+    """Yield (line_no, raw_comment, inner_text) in strictly O(n) single-pass time.
+    Handles unterminated opening tags once at EOF so missing closers cannot evade detection
+    or cause quadratic scanning."""
+    pos = 0
+    line_no = 1
+    n = len(text)
+    while pos < n:
+        start = text.find("<!--", pos)
+        if start == -1:
+            break
+        line_no += text.count("\n", pos, start)
+        end = text.find("-->", start + 4)
+        if end == -1:
+            raw = text[start:]
+            inner = text[start + 4:].strip()
+            if inner:
+                yield line_no, raw, inner
+            break
+        raw = text[start:end + 3]
+        inner = text[start + 4:end].strip()
+        if inner:
+            yield line_no, raw, inner
+        line_no += text.count("\n", start, end + 3)
+        pos = end + 3
 
 
 def _obfuscation(rel, text):
@@ -561,13 +610,9 @@ def _obfuscation(rel, text):
             findings.append(catalog.finding("mixed-script-word", rel, n, body))
     ext = os.path.splitext(rel)[1].lower()
     if ext in (".md", ".markdown"):
-        for m in HTML_COMMENT.finditer(text):
-            inner = m.group(1).strip()
-            if not inner:
-                continue
-            line_no = text.count("\n", 0, m.start()) + 1
+        for line_no, raw_comment, inner in _iter_html_comments(text):
             sev = "medium" if len(inner) > LONG_HTML_COMMENT_CHARS else "info"
-            findings.append(catalog.finding("hidden-html-comment", rel, line_no, m.group(0), severity=sev))
+            findings.append(catalog.finding("hidden-html-comment", rel, line_no, raw_comment, severity=sev))
     return findings
 
 

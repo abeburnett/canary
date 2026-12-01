@@ -16,7 +16,7 @@ import shlex
 import shutil
 from dataclasses import dataclass
 
-from canary import installers
+from canary import installers, platform_compat
 
 SUPPORT = os.path.join("Library", "Application Support", "Canary")
 # Skills folders in any repository, and the user-level ones by the same name.
@@ -25,7 +25,7 @@ SHELL_SYNTAX = set(";&|<>()$`\\\n\r*?[]{}~")
 SHELL_TOOLS = {"Bash"}
 # A shell command naming the quarantine reads or changes a package that is
 # still waiting for its check.
-QUARANTINE_TEXT = re.compile(r"application\\?\s*support/canary/quarantine", re.I)
+QUARANTINE_TEXT = re.compile(r"(?:application\\?\s*support/canary|skillcanary)/quarantine", re.I)
 REDIRECT = ("This installs skills or plugins without SkillCanary checking them first. "
             "Run the installer as a command of its own through `canary install -- <command>` "
             "(for example `canary install -- npx skills add <owner/repo>`), or use "
@@ -89,7 +89,7 @@ class PlannedFile:
 
 
 def quarantine_dir(home):
-    return os.path.join(home, SUPPORT, "quarantine")
+    return os.path.join(platform_compat.default_support_dir(home), "quarantine")
 
 
 def user_skill_roots(home, adapters):
@@ -246,7 +246,7 @@ def decide_kind(call, home, roots, canary_bin, can_rewrite=False):
             return UNREADABLE, "unreadable"  # a patch the adapter could not read
         if any(_creates_skill(p, roots) for p in call.paths_written):
             return NEW_SKILL, "new_skill"
-        support = _fold(os.path.realpath(os.path.join(home, SUPPORT)))
+        support = _fold(os.path.realpath(platform_compat.default_support_dir(home)))
         lockfile = _fold(os.path.realpath(os.path.join(home, ".agents", ".canary-lock.json")))
         quarantine_root = _fold(os.path.realpath(quarantine_dir(home)))
         agent_file = _fold(os.path.realpath(os.path.join(

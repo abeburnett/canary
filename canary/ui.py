@@ -1,34 +1,56 @@
-"""Native macOS SwiftUI progress HUD + cross-platform approval UI (Linux & Windows supported).
+"""Native macOS SwiftUI progress HUD + cross-platform approval UI.
 
 Security invariants preserved:
   - Human-only excerpts, flagged lines, and isolated AI summaries are rendered
-    ONLY inside the local human approval window (or /dev/tty on headless Linux),
-    never returned in stdout/JSON to an agent.
-  - Session IPC files live in a private 0700 directory cleaned up on exit.
-  - Typed confirmation for UNSAFE overrides is verified again on the Python side
-    (fail closed).
+    ONLY inside an independent local GUI window (SwiftUI on macOS, Zenity on
+    Linux, WinForms on Windows), never returned in stdout/JSON or written to a
+    caller-controlled terminal.
+  - Session IPC files live inside SkillCanary's Guard-protected quarantine
+    directory (mode 0700), written exclusively via mkstemp + os.replace and read
+    with O_NOFOLLOW, and cleaned up after confirming helper exit.
+  - Helper discovery never trusts caller-controlled environment paths and
+    verifies file type, ownership, and non-world/group-writable permissions.
+  - Typed confirmation for UNSAFE overrides, helper exit code 0, and strict
+    boolean/string schema are verified fail-closed on the Python side.
 """
 from __future__ import annotations
 
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-import time
 
 from canary import explain, platform_compat, scan
 
 DIALOG_SECONDS = 300
+MAX_RESULT_BYTES = 65536
+
+
+def _is_trusted_helper(path: str) -> bool:
+    """Verify helper binary is a non-symlink regular executable owned by root or
+    the current user and not writable by group or others."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    if not os.access(path, os.X_OK):
+        return False
+    if hasattr(os, "geteuid"):
+        if st.st_uid not in (0, os.geteuid()):
+            return False
+        if (st.st_mode & 0o022) != 0:
+            return False
+    return True
 
 
 def find_prompt_binary() -> str | None:
     if not platform_compat.is_macos() or os.environ.get("CANARY_NO_NATIVE_UI") == "1":
         return None
-    env_bin = os.environ.get("CANARY_PROMPT_BIN")
-    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
-        return env_bin
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     candidates = [
         os.path.join(repo_root, "bin", "canary-prompt"),
@@ -36,7 +58,7 @@ def find_prompt_binary() -> str | None:
         "/usr/local/bin/canary-prompt",
     ]
     for path in candidates:
-        if os.path.isfile(path) and os.access(path, os.X_OK):
+        if _is_trusted_helper(path):
             return path
     return None
 
@@ -57,7 +79,6 @@ def classify_tone(summary: dict) -> str:
         return "unsafe"
     if verdict == "LIKELY_SAFE":
         return "safe"
-    # Separate legitimate capabilities (clean scan + confident SAFE AI review) from threat warnings
     risks = summary.get("risks") or []
     caps = summary.get("capabilities") or []
     cov = summary.get("_coverage") or {}
@@ -180,7 +201,22 @@ def build_ui_payload(summary: dict, plain_caps: dict[str, str], hosts_map: dict)
         replacing_note = f"Replaces existing install at {paths} (previous copy backed up for `canary restore`)."
 
     owner, repo = summary.get("owner"), summary.get("repo")
-    can_trust = bool(tone == "safe" and owner and repo and not summary.get("replacing"))
+    # Only offer "trust source" when genuinely clean (zero scored findings, zero review caps, complete coverage, confident SAFE AI).
+    cov = summary.get("_coverage") or {}
+    clf = summary.get("_classifier") or {}
+    has_scored_findings = bool(summary.get("_has_scored_findings"))
+    can_trust = bool(
+        tone == "safe"
+        and owner
+        and repo
+        and not summary.get("replacing")
+        and not summary.get("capabilities")
+        and not has_scored_findings
+        and cov.get("complete", False)
+        and clf.get("status") == "ok"
+        and clf.get("verdict") == "SAFE"
+        and clf.get("confident", False)
+    )
     trust_label = (
         f"Trust github.com/{owner}/{repo} for future verified clean instruction-only skills"
         if can_trust
@@ -213,22 +249,98 @@ def build_ui_payload(summary: dict, plain_caps: dict[str, str], hosts_map: dict)
 
 
 def _atomic_write_json(path: str, data: dict) -> None:
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh)
-    os.replace(tmp, path)
+    parent = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _safe_read_result_json(path: str) -> dict | None:
+    """Read result.json without following symlinks and validate strict PromptResult schema."""
+    flags = os.O_RDONLY | platform_compat.nofollow_flag()
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_RESULT_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(MAX_RESULT_BYTES + 1)
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    if len(raw) > MAX_RESULT_BYTES:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    # Strict schema check: every required field must have exact primitive type
+    required_bools = ("approved", "cancelled", "timed_out", "trust_source")
+    for k in required_bools:
+        if not isinstance(data.get(k), bool):
+            return None
+    if not isinstance(data.get("typed"), str):
+        return None
+    return data
+
+
+def _parse_prompt_result(res: dict | None, returncode: int, payload: dict) -> tuple[bool | None, bool]:
+    """Fail-closed validation of helper exit status and PromptResult dict."""
+    if returncode != 0 or res is None:
+        return None, False
+    if res["timed_out"]:
+        return None, False
+    if res["cancelled"] or res["approved"] is not True:
+        return False, False
+    confirm = payload.get("confirm_phrase")
+    if confirm is not None:
+        if not isinstance(confirm, str) or not confirm.strip():
+            return False, False
+        typed = res["typed"].strip().casefold()
+        if not typed or typed != confirm.strip().casefold():
+            return False, False
+    trust_ok = bool(res["trust_source"] and payload.get("can_trust_source"))
+    return True, trust_ok
 
 
 class ProgressSession:
     """Manages a live macOS SwiftUI progress HUD that transitions into the verdict sheet."""
 
-    def __init__(self, source_label: str, enabled: bool = True, timeout_s: int = DIALOG_SECONDS):
+    def __init__(
+        self,
+        source_label: str,
+        enabled: bool = True,
+        timeout_s: int = DIALOG_SECONDS,
+        session_parent: str | None = None,
+    ):
         self.source_label = source_label
         self.enabled = enabled
         self.timeout_s = timeout_s
+        self.session_parent = session_parent or os.path.join(
+            platform_compat.default_support_dir(), "quarantine", "ui-sessions"
+        )
         self.prompt_bin = find_prompt_binary() if enabled else None
         self.session_dir: str | None = None
         self.proc: subprocess.Popen | None = None
+        self.launched: bool = False
         self.steps = [
             {"id": "fetch", "label": "Quarantining package", "status": "active", "detail": source_label},
             {"id": "scan", "label": "Scanning raw UTF-8 & static rules", "status": "pending", "detail": None},
@@ -239,9 +351,11 @@ class ProgressSession:
         if not self.enabled:
             return self
         if self.prompt_bin:
-            self.session_dir = tempfile.mkdtemp(prefix="canary-ui-")
+            os.makedirs(self.session_parent, mode=0o700, exist_ok=True)
+            self.session_dir = tempfile.mkdtemp(prefix="s-", dir=self.session_parent)
             os.chmod(self.session_dir, 0o700)
             self._write_progress()
+            self.launched = True
             try:
                 self.proc = subprocess.Popen(
                     [self.prompt_bin, "--session", self.session_dir, "--timeout", str(self.timeout_s)],
@@ -285,60 +399,45 @@ class ProgressSession:
     def cancelled_early(self) -> bool:
         if not self.proc or not self.session_dir:
             return False
-        if self.proc.poll() is not None:
-            res_path = os.path.join(self.session_dir, "result.json")
-            if os.path.isfile(res_path):
-                try:
-                    data = json.loads(open(res_path, encoding="utf-8").read())
-                    return bool(data.get("cancelled"))
-                except (OSError, ValueError):
-                    return True
-            return True
-        return False
+        rc = self.proc.poll()
+        if rc is None:
+            return False
+        res = _safe_read_result_json(os.path.join(self.session_dir, "result.json"))
+        if res is not None and res["timed_out"]:
+            return False
+        return bool(res is not None and res["cancelled"] and rc == 0)
 
     def decide(self, payload: dict) -> tuple[bool | None, bool]:
-        """Transition live HUD into the verdict sheet and await human decision."""
+        """Transition live HUD into the verdict sheet and await human decision.
+
+        A failed launch, early crash, early cancel, or early timeout is terminal:
+        the helper is never relaunched for the same decision.
+        """
         if not self.prompt_bin or not self.session_dir:
             return None, False
-        if self.proc is None or self.proc.poll() is not None:
-            # Relaunch if not running (unless user explicitly cancelled early)
+        if self.proc is None:
+            return None, False
+        if self.proc.poll() is not None:
             if self.cancelled_early():
                 return False, False
-            try:
-                self.proc = subprocess.Popen(
-                    [self.prompt_bin, "--session", self.session_dir, "--timeout", str(self.timeout_s)],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except OSError:
-                return None, False
+            return None, False
 
-        _atomic_write_json(os.path.join(self.session_dir, "state.json"), payload)
         try:
-            self.proc.wait(timeout=self.timeout_s + 30)
+            _atomic_write_json(os.path.join(self.session_dir, "state.json"), payload)
+        except OSError:
+            return None, False
+        try:
+            rc = self.proc.wait(timeout=self.timeout_s + 30)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
             return None, False
 
-        res_path = os.path.join(self.session_dir, "result.json")
-        if not os.path.isfile(res_path):
-            return None, False
-        try:
-            res = json.loads(open(res_path, encoding="utf-8").read())
-        except (OSError, ValueError):
-            return None, False
-        if res.get("timed_out"):
-            return None, False
-        if not res.get("approved"):
-            return False, False
-        # Double-check typed confirmation fail-closed on Python side
-        confirm = payload.get("confirm_phrase")
-        if confirm:
-            typed = (res.get("typed") or "").strip().casefold()
-            if not typed or typed != confirm.strip().casefold():
-                return False, False
-        return True, bool(res.get("trust_source"))
+        res = _safe_read_result_json(os.path.join(self.session_dir, "result.json"))
+        return _parse_prompt_result(res, rc, payload)
 
     def __exit__(self, *exc) -> None:
         if self.proc and self.proc.poll() is None:
@@ -354,6 +453,14 @@ class ProgressSession:
                 self.proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    try:
+                        self.proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
         if self.session_dir:
             shutil.rmtree(self.session_dir, ignore_errors=True)
             self.session_dir = None
@@ -399,78 +506,59 @@ def _format_plain_prompt(payload: dict) -> str:
 
 
 def _ask_linux(payload: dict, confirm: str | None) -> bool | None:
-    """Linux approval via zenity/kdialog when a GUI session exists, else direct /dev/tty."""
+    """Linux approval via independent GUI dialog (zenity). Fails closed when headless
+    so package evidence never reaches an agent-controlled terminal."""
     text = _format_plain_prompt(payload)
     yes_label = payload.get("yes_label") or "Install"
     has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
-    if has_gui and shutil.which("zenity"):
-        try:
-            if confirm:
-                proc = subprocess.run(
-                    [
-                        "zenity", "--entry", "--title=SkillCanary",
-                        f"--text={text}\n\nType {confirm} to install anyway:",
-                        f"--ok-label={yes_label}", "--cancel-label=Cancel",
-                        f"--timeout={DIALOG_SECONDS}",
-                    ],
-                    capture_output=True, text=True, timeout=DIALOG_SECONDS + 15,
-                )
-                if proc.returncode != 0:
-                    return False if proc.returncode == 1 else None
-                typed = proc.stdout.strip().casefold()
-                return bool(typed) and typed == confirm.strip().casefold()
+    if not (has_gui and shutil.which("zenity")):
+        return None
+
+    try:
+        if confirm:
+            if not isinstance(confirm, str) or not confirm.strip():
+                return None
+            # Note: zenity --entry renders --text with gtk_label_set_text (not Pango markup);
+            # double underscores prevent GTK mnemonic stripping.
+            entry_text = text.replace("_", "__")
             proc = subprocess.run(
                 [
-                    "zenity", "--question", "--title=SkillCanary",
-                    f"--text={text}", f"--ok-label={yes_label}", "--cancel-label=Cancel",
+                    "zenity", "--entry", "--title=SkillCanary",
+                    f"--text={entry_text}\n\nType {confirm} to install anyway:",
+                    f"--ok-label={yes_label}", "--cancel-label=Cancel",
                     f"--timeout={DIALOG_SECONDS}",
                 ],
                 capture_output=True, text=True, timeout=DIALOG_SECONDS + 15,
             )
-            return True if proc.returncode == 0 else (False if proc.returncode == 1 else None)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
+            if proc.returncode != 0:
+                return False if proc.returncode == 1 else None
+            typed = proc.stdout.strip().casefold()
+            return bool(typed) and typed == confirm.strip().casefold()
 
-    # Headless Linux fallback: direct /dev/tty ONLY (never agent-controlled stdin)
-    try:
-        tty_in = open("/dev/tty", "r", encoding="utf-8")
-        tty_out = open("/dev/tty", "w", encoding="utf-8")
-    except OSError:
+        cmd = [
+            "zenity", "--question", "--no-markup", "--title=SkillCanary",
+            f"--text={text}", f"--ok-label={yes_label}", "--cancel-label=Cancel",
+            f"--timeout={DIALOG_SECONDS}",
+        ]
+        if payload.get("tone") in ("review", "unsafe"):
+            cmd.append("--default-cancel")
+        proc = subprocess.run(
+            cmd,
+            capture_output=True, text=True, timeout=DIALOG_SECONDS + 15,
+        )
+        return True if proc.returncode == 0 else (False if proc.returncode == 1 else None)
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    try:
-        tty_out.write("\n" + "=" * 68 + "\n" + text + "\n" + "=" * 68 + "\n")
-        if confirm:
-            tty_out.write(f'Type "{confirm}" to install anyway (or press Enter to cancel): ')
-            tty_out.flush()
-            ans = tty_in.readline().strip().casefold()
-            return bool(ans) and ans == confirm.strip().casefold()
-        default_no = payload.get("tone") in ("review", "unsafe")
-        prompt = f"{yes_label}? [y/N]: " if default_no else f"{yes_label}? [Y/n]: "
-        tty_out.write(prompt)
-        tty_out.flush()
-        ans = tty_in.readline().strip().lower()
-        if not ans:
-            return not default_no
-        return ans in ("y", "yes")
-    except OSError:
-        return None
-    finally:
-        tty_in.close()
-        tty_out.close()
 
 
-def _ask_windows(payload: dict, confirm: str | None) -> bool | None:
-    """Windows native WinForms dialog via built-in PowerShell (zero external dependencies)."""
-    shell = shutil.which("powershell.exe") or shutil.which("pwsh")
-    if not shell:
-        return None
-    text = _format_plain_prompt(payload)
-    yes_label = payload.get("yes_label") or "Install"
-    ps_script = r"""
-param([string]$Body, [string]$YesLabel, [string]$ConfirmPhrase, [string]$Tone)
+_WINFORMS_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$raw = [Console]::In.ReadToEnd()
+$cfg = $raw | ConvertFrom-Json
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'SkillCanary'
 $form.Size = New-Object System.Drawing.Size(580, 480)
@@ -484,13 +572,13 @@ $box.ScrollBars = 'Vertical'
 $box.Font = New-Object System.Drawing.Font('Consolas', 9.5)
 $box.Location = New-Object System.Drawing.Point(16, 16)
 $box.Size = New-Object System.Drawing.Size(532, 320)
-$box.Text = $Body
+$box.Text = [string]$cfg.body
 $form.Controls.Add($box)
 
 $inputBox = $null
-if ($ConfirmPhrase) {
+if ($cfg.confirm_phrase) {
     $lbl = New-Object System.Windows.Forms.Label
-    $lbl.Text = "Type '$ConfirmPhrase' to install anyway:"
+    $lbl.Text = "Type '" + [string]$cfg.confirm_phrase + "' to install anyway:"
     $lbl.Location = New-Object System.Drawing.Point(16, 344)
     $lbl.AutoSize = $true
     $form.Controls.Add($lbl)
@@ -502,7 +590,7 @@ if ($ConfirmPhrase) {
 }
 
 $yesBtn = New-Object System.Windows.Forms.Button
-$yesBtn.Text = $YesLabel
+$yesBtn.Text = [string]$cfg.yes_label
 $yesBtn.Location = New-Object System.Drawing.Point(340, 400)
 $yesBtn.Size = New-Object System.Drawing.Size(100, 30)
 $yesBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
@@ -515,23 +603,37 @@ $cancelBtn.Size = New-Object System.Drawing.Size(100, 30)
 $cancelBtn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
 $form.Controls.Add($cancelBtn)
 $form.CancelButton = $cancelBtn
-if ($Tone -eq 'safe' -or $Tone -eq 'capabilities') { $form.AcceptButton = $yesBtn }
+if ($cfg.tone -eq 'safe' -or $cfg.tone -eq 'capabilities') { $form.AcceptButton = $yesBtn }
 
 $dr = $form.ShowDialog()
 if ($dr -eq [System.Windows.Forms.DialogResult]::OK) {
-    Write-Output "OK"
+    Write-Output 'OK'
     if ($inputBox) { Write-Output $inputBox.Text }
 } else {
-    Write-Output "CANCEL"
+    Write-Output 'CANCEL'
 }
 """
+
+
+def _ask_windows(payload: dict, confirm: str | None) -> bool | None:
+    """Windows native WinForms dialog via fixed PowerShell script receiving JSON over stdin."""
+    shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if not shell:
+        return None
+    if confirm is not None and (not isinstance(confirm, str) or not confirm.strip()):
+        return None
+    wire = json.dumps(
+        {
+            "body": _format_plain_prompt(payload),
+            "yes_label": payload.get("yes_label") or "Install",
+            "confirm_phrase": confirm or "",
+            "tone": payload.get("tone") or "review",
+        }
+    )
     try:
         proc = subprocess.run(
-            [
-                shell, "-NoProfile", "-NonInteractive", "-STA", "-Command", ps_script,
-                "-Body", text, "-YesLabel", yes_label,
-                "-ConfirmPhrase", confirm or "", "-Tone", payload.get("tone") or "review",
-            ],
+            [shell, "-NoProfile", "-NonInteractive", "-STA", "-Command", _WINFORMS_SCRIPT],
+            input=wire,
             capture_output=True, text=True, timeout=DIALOG_SECONDS + 30,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -542,7 +644,7 @@ if ($dr -eq [System.Windows.Forms.DialogResult]::OK) {
     if not lines or lines[0].strip() != "OK":
         return False
     if confirm:
-        typed = (lines[1].strip().casefold() if len(lines) > 1 else "")
+        typed = lines[1].strip().casefold() if len(lines) > 1 else ""
         return bool(typed) and typed == confirm.strip().casefold()
     return True
 

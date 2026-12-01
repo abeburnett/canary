@@ -11,10 +11,11 @@ decide with the facts in front of you.
 
 ## What you see
 
-When an agent installs a skill, or one appears in your skills folder without
-a check, SkillCanary holds it in quarantine and opens a live progress window
-(`Quarantining package → Scanning raw UTF-8 & static rules → Isolated zero-tool
-AI review`), then transitions straight into a native verdict sheet:
+When you or an agent install a skill with `canary add`, SkillCanary holds it in
+quarantine and opens a live macOS progress window (`Quarantining package →
+Scanning raw UTF-8 & static rules → Isolated zero-tool AI review`), then
+transitions straight into a native verdict sheet (`canary install` and the
+background watcher show the native confirmation dialog):
 
 - **Verified Clean (green):** Both raw static checks and the isolated AI review
   passed; Markdown instructions only. Shows a compact security receipt (files,
@@ -96,19 +97,19 @@ only in the question on your screen, labelled as coming from the skill.
 
 | Platform | Status | Approval UI & storage |
 | --- | --- | --- |
-| **macOS** | **Tested** | Native SwiftUI live progress HUD & inline verdict sheet (`scripts/build-macos-ui.sh`, AppleScript fallback), Guard hooks, `launchd` watcher |
-| **Linux** | **Implemented (untested — PRs welcome)** | `zenity` GUI dialog when `$DISPLAY`/`$WAYLAND_DISPLAY` is set, or direct `/dev/tty` interactive prompt (never agent stdin); `$XDG_DATA_HOME/skillcanary` |
-| **Windows** | **Implemented (untested — PRs welcome)** | Native PowerShell WinForms modal dialog (zero external deps), `msvcrt` file locks, `%LOCALAPPDATA%\SkillCanary` |
+| **macOS** | **Tested** | Universal (`arm64` + `x86_64`) native SwiftUI live progress HUD & inline verdict sheet (`scripts/build-macos-ui.sh`, AppleScript fallback), Guard hooks, `launchd` watcher |
+| **Linux** | **Implemented (untested — PRs welcome)** | `canary check` and `canary add` via `zenity` GUI dialog (`--no-markup`) when `$DISPLAY`/`$WAYLAND_DISPLAY` is set (fails closed when headless so package text never reaches an agent's terminal); `$XDG_DATA_HOME/skillcanary` |
+| **Windows** | **Experimental (`canary check` only, untested — PRs welcome)** | `canary check` static & isolated AI scanner with reparse-point checks and `%LOCALAPPDATA%\SkillCanary`; `canary add` is explicitly gated pending symlink-safe Win32 handle-confined extraction/install |
 
 ## Install
 
-On macOS, install with Homebrew (or clone this repo and run `scripts/build-macos-ui.sh` to build the native SwiftUI helper):
+On macOS, install with Homebrew (or clone this repo and run `scripts/build-macos-ui.sh` to build the universal SwiftUI helper):
 
 ```bash
 brew tap abeburnett/tap && brew trust abeburnett/tap && brew install skillcanary
 ```
 
-On Linux and Windows (experimental/untested — feedback and PRs welcome), clone this repo and run `python3 bin/canary check <folder> --text` or `python3 bin/canary add <github-link>`.
+On Linux (untested — PRs welcome), clone this repo and run `python3 bin/canary check <folder> --text` or `python3 bin/canary add <github-link>` in a GUI session with `zenity`. On Windows (experimental, untested), run `python bin/canary check <folder> --text`.
 
 Then choose a protection level (macOS):
 
@@ -126,7 +127,7 @@ ask. `canary doctor` shows what is in force on your Mac.
 - `canary install -- <installer command>` runs `npx skills add …` or `claude plugin install …` through the check.
 - `canary check <folder> --text` checks a skill without installing it.
 - `canary explain <github-link-or-folder>` shows every flagged line and why. It runs only in your own terminal, not an agent's.
-- `canary trust-source <owner/repo>` optionally trusts a verified GitHub repo for future **verified clean, instructions-only** skills (any script, hook, MCP server, or threat finding still prompts).
+- `canary trust-source <owner/repo>` optionally trusts a verified GitHub repo (after your interactive confirmation dialog) for future **verified clean, instructions-only** skills (complete coverage, confident SAFE AI review, zero scored findings, zero code/tool capabilities, and no replacement). Any script, hook, MCP server, replacement, or finding still prompts. Use `--list` or `--remove <owner/repo>` to inspect or revoke immediately.
 - `canary list` shows checked, held and unchecked skills, and ends with a
   total of the installs SkillCanary checked and what its hook recorded
   stopping.

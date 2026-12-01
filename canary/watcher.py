@@ -219,7 +219,7 @@ class Watcher:
     def __init__(self, home, support=None, *, ask=None, notify=None, backend="auto",
                  model=None, settle=SETTLE_SECONDS, max_wait=MAX_WAIT_SECONDS):
         self.home = home
-        self.support = support or os.path.join(home, guestlist.SUPPORT[2:])
+        self.support = guestlist._support_for_home(home, support)
         self.ask = ask or add.ask
         self.notify = notify or _notify
         self.backend, self.model = backend, model
@@ -740,7 +740,7 @@ def restore(held_id, home=None, support=None, ask=None, backend="auto", model=No
     home = home or os.path.expanduser("~")
     w = Watcher.__new__(Watcher)
     w.home = home
-    w.support = support or os.path.join(home, guestlist.SUPPORT[2:])
+    w.support = guestlist._support_for_home(home, support)
     # The command prints why it failed, so it sends no notification as well.
     w.ask, w.notify = ask or add.ask, lambda text: None
     w.backend, w.model = backend, model
@@ -775,7 +775,7 @@ def drop(held_id, home=None, support=None, ask=None):
     SkillCanary's dialog. (True, the line), or (False, the line saying why
     it stays held). A failed ledger write raises OSError and deletes nothing."""
     home = home or os.path.expanduser("~")
-    support = support or os.path.join(home, guestlist.SUPPORT[2:])
+    support = guestlist._support_for_home(home, support)
     ask = ask or (lambda text, verdict: add.ask(text, verdict, yes="Delete"))
     roots = guestlist.user_roots(home)
     h = next((h for h in held(support, roots) if h["id"] == held_id), None)

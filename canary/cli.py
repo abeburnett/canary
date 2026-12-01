@@ -515,6 +515,9 @@ def _trust_source(args):
     except (add.SourceError, add.LockError) as exc:
         print(f"canary: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    if updated is None:
+        print(f"Not trusted: github.com/{spec.lower()} was not approved by the person.")
+        return 1
     verb = "Removed" if remove else "Trusted"
     print(f"{verb} github.com/{spec.lower()} ({len(updated)} trusted source(s) total).")
     return 0
